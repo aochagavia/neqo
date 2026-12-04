@@ -236,3 +236,90 @@ fn no_initial_priority_update_for_default() {
         }
     }
 }
+
+/// Creates a POST with a large body and then a GET, with the given priorities, and sends
+/// everything the congestion window allows. Returns whether the server received the GET's
+/// headers.
+#[expect(clippy::unwrap_used, reason = "OK in test code.")]
+fn later_get_headers_received(post_priority: Priority, get_priority: Priority) -> bool {
+    let (mut client, mut server) = connect();
+
+    let post = client
+        .fetch(
+            now(),
+            "POST",
+            &("https", "something.com", "/upload"),
+            &[],
+            post_priority,
+        )
+        .unwrap();
+    // Far more than the client's initial congestion window allows it to send.
+    let body = vec![0x42; 100_000];
+    let mut sent = 0;
+    while sent < body.len() {
+        let n = client.send_data(post, &body[sent..], now()).unwrap();
+        if n == 0 {
+            break;
+        }
+        sent += n;
+    }
+    assert!(
+        sent > 50_000,
+        "only {sent} bytes of the POST body were buffered"
+    );
+
+    // Leave the GET's send side open: a closed stream can overtake an earlier one
+    // because of a bug (fix is still in-flight https://github.com/mozilla/neqo/pull/4471).
+    let get = client
+        .fetch(
+            now(),
+            "GET",
+            &("https", "something.com", "/"),
+            &[],
+            get_priority,
+        )
+        .unwrap();
+
+    // Send everything the congestion window allows, without ACKs, so the POST
+    // body never runs out while the client is sending.
+    while let Some(d) = client.process_output(now()).dgram() {
+        drop(server.process(Some(d), now()));
+    }
+
+    server
+        .events()
+        .any(|e| matches!(e, Http3ServerEvent::Headers { stream, .. } if stream.stream_id() == get))
+}
+
+/// THIS TEST IS CURRENTLY FAILING. It asserts a situation we'd like to be true, but is currently
+/// not implemented: a request with higher urgency should be prioritized above a less
+/// urgent request with a large body, even if the large request was created first.
+///
+/// Note: the urgencies are taken from what Firefox uses for `fetch()`. A POST with no priority
+/// has urgency `3`, and a `fetch(url, { priority: 'high' })` GET has urgency `2`.
+#[test]
+fn urgent_request_not_starved_by_less_urgent_upload() {
+    let get_headers_received =
+        later_get_headers_received(Priority::new(3, false), Priority::new(2, false));
+
+    // This assertion is currently failing: the GET headers weren't received by the client
+    assert!(
+        get_headers_received,
+        "urgency 2 GET was starved by urgency 3 POST body"
+    );
+}
+
+/// THIS TEST IS CURRENTLY FAILING. It asserts a situation we'd like to be true, but is currently
+/// not implemented: incremental requests of equal urgency should share bandwidth, so a request
+/// with a large body must not starve an incremental request created after it.
+#[test]
+fn incremental_request_not_starved_by_incremental_upload() {
+    let get_headers_received =
+        later_get_headers_received(Priority::new(3, true), Priority::new(3, true));
+
+    // This assertion is currently failing: the GET headers weren't received by the client
+    assert!(
+        get_headers_received,
+        "incremental GET was starved by incremental POST body of equal urgency"
+    );
+}
